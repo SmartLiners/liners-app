@@ -6,7 +6,6 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import 'ble_protocol.dart';
 import 'risk.dart';
-import 'thresholds.dart';
 
 enum LinkState { idle, scanning, connecting, connected, reconnecting }
 
@@ -18,24 +17,20 @@ class AlertEvent {
   final String detail;
 }
 
-/// אחראי על החיבור ל-ESP32, חישוב רמת הסיכון והתראות.
+/// מתחבר ל-ESP32, קורא את רמות הסיכון שהלוח חישב (טבלה 3) ומתריע בטלפון.
+/// בנוסף, הטלפון עצמו מתריע על ניתוק או על הפסקה בקבלת נתונים.
 class Monitor extends ChangeNotifier {
-  Monitor(this.thresholds);
-
   static const _native = MethodChannel('liners/alerts');
-  static const pressureWindow = Duration(seconds: 10); // חלון לממוצע הלחץ
-  static const staleAfter = Duration(seconds: 15); // אין נתונים -> אזהרה
-  static const repeatHigh = Duration(minutes: 2); // חזרה על התראה אדומה
+  static const staleAfter = Duration(seconds: 15);
+  static const repeatHigh = Duration(minutes: 2);
 
-  Thresholds thresholds;
   LinkState state = LinkState.idle;
   String? deviceName;
   String? error;
 
   final Map<Signal, double> values = {};
+  DeviceStatus? status;
   DateTime? lastPacket;
-  double? baseline;
-  DateTime? wearStart;
 
   Map<String, Finding> findings = {};
   Level overall = Level.unknown;
@@ -44,37 +39,24 @@ class Monitor extends ChangeNotifier {
   final _alerts = StreamController<AlertEvent>.broadcast();
   Stream<AlertEvent> get alerts => _alerts.stream;
 
-  final List<(DateTime, double)> _pressure = [];
-  DateTime? _humidSince;
   final Map<String, Level> _lastLevel = {};
   final Map<String, DateTime> _lastHighAlert = {};
 
   BluetoothDevice? _device;
+  BluetoothCharacteristic? _control;
   final List<StreamSubscription<List<int>>> _dataSubs = [];
   StreamSubscription<BluetoothConnectionState>? _connSub;
   Timer? _tick;
   Timer? _reconnectTimer;
   bool _userDisconnect = false;
 
+  bool get canControl => state == LinkState.connected && _control != null;
+
   Future<void> init() async {
     try {
       await _native.invokeMethod('requestPermission');
     } catch (_) {}
     _tick = Timer.periodic(const Duration(seconds: 1), (_) => _evaluate());
-  }
-
-  double? get pressureAvg {
-    if (_pressure.isEmpty) return null;
-    var sum = 0.0;
-    for (final s in _pressure) {
-      sum += s.$2;
-    }
-    return sum / _pressure.length;
-  }
-
-  Duration? get wornFor {
-    final ws = wearStart;
-    return ws == null ? null : DateTime.now().difference(ws);
   }
 
   // ---------------- חיבור ----------------
@@ -139,7 +121,7 @@ class Monitor extends ChangeNotifier {
       await d.connect(timeout: const Duration(seconds: 15));
       await _subscribe(d);
       _connSub = d.connectionState.listen(_onConnState);
-      wearStart ??= DateTime.now();
+      lastPacket = DateTime.now();
       _set(LinkState.connected);
       _log('חיבור', Level.ok, 'מחובר ל-$deviceName');
     } catch (e) {
@@ -158,28 +140,42 @@ class Monitor extends ChangeNotifier {
 
   Future<void> _subscribe(BluetoothDevice d) async {
     final services = await d.discoverServices();
-    var count = 0;
+    var hasStatus = false;
+    _control = null;
     for (final s in services) {
       for (final c in s.characteristics) {
-        final sig = BleIds.signalFor(c.characteristicUuid);
-        if (sig == null) continue;
-        count++;
+        final uuid = c.characteristicUuid;
+        if (BleIds.is128(uuid, BleIds.linersControl)) {
+          _control = c;
+          continue;
+        }
+        final isStatus = BleIds.is128(uuid, BleIds.linersStatus);
+        final sig = BleIds.signalFor(uuid);
+        if (!isStatus && sig == null) continue;
+        if (isStatus) hasStatus = true;
+
+        void handle(List<int> data) => isStatus ? _onStatus(data) : _onData(sig!, data);
+
         if (c.properties.notify || c.properties.indicate) {
-          _dataSubs.add(c.onValueReceived.listen((data) => _onData(sig, data)));
+          _dataSubs.add(c.onValueReceived.listen(handle));
           await c.setNotifyValue(true);
-        } else if (c.properties.read) {
-          _onData(sig, await c.read());
+        }
+        if (c.properties.read) {
+          try {
+            handle(await c.read());
+          } catch (_) {}
         }
       }
     }
-    if (count == 0) {
-      throw Exception('המכשיר לא חושף את מאפייני המדידה של LinerS');
+    if (!hasStatus) {
+      throw Exception('בקוד של ה-ESP32 חסר שירות LinerS. יש להעלות ללוח את LinerS.ino המעודכן');
     }
   }
 
   void _onConnState(BluetoothConnectionState s) {
     if (s != BluetoothConnectionState.disconnected || state != LinkState.connected) return;
     _cancelData();
+    _control = null;
     if (_userDisconnect) {
       _set(LinkState.idle);
       return;
@@ -202,6 +198,7 @@ class Monitor extends ChangeNotifier {
     _userDisconnect = true;
     _reconnectTimer?.cancel();
     _cancelData();
+    _control = null;
     await _connSub?.cancel();
     _connSub = null;
     final d = _device;
@@ -211,8 +208,7 @@ class Monitor extends ChangeNotifier {
       } catch (_) {}
     }
     values.clear();
-    _pressure.clear();
-    _humidSince = null;
+    status = null;
     lastPacket = null;
     _set(LinkState.idle);
     _evaluate();
@@ -225,46 +221,46 @@ class Monitor extends ChangeNotifier {
     _dataSubs.clear();
   }
 
+  // ---------------- פקודות ללוח ----------------
+
+  Future<void> _command(String cmd, String logText) async {
+    final c = _control;
+    if (c == null) return;
+    try {
+      await c.write(cmd.codeUnits);
+      _log('פקודה', Level.ok, logText);
+    } catch (e) {
+      error = 'שליחת הפקודה נכשלה: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setBaseline() => _command('b', 'נשלחה בקשה לקביעת baseline');
+  Future<void> resetWear() => _command('r', 'זמן הלבישה אופס');
+
   // ---------------- נתונים ----------------
 
   void _onData(Signal sig, List<int> data) {
     final v = BleIds.parse(sig, data);
-    if (v == null) return;
-    final now = DateTime.now();
-    values[sig] = v;
-    lastPacket = now;
-    if (sig == Signal.pressure) {
-      _pressure.add((now, v));
-      _pressure.removeWhere((s) => now.difference(s.$1) > pressureWindow);
+    lastPacket = DateTime.now();
+    if (v == null) {
+      values.remove(sig);
+    } else {
+      values[sig] = v;
     }
-    if (sig == Signal.skinTemp && baseline == null) baseline = v;
+  }
+
+  void _onStatus(List<int> data) {
+    final s = DeviceStatus.parse(data);
+    if (s == null) return;
+    status = s;
+    lastPacket = DateTime.now();
     _evaluate();
   }
 
-  void setBaseline() {
-    final skin = values[Signal.skinTemp];
-    if (skin == null) return;
-    baseline = skin;
-    _log('טמפרטורה', Level.ok, 'נקבע baseline: ${skin.toStringAsFixed(2)} °C');
-    _evaluate();
-  }
-
-  void resetWear() {
-    wearStart = state == LinkState.idle ? null : DateTime.now();
-    _log('זמן לבישה', Level.ok, 'זמן הלבישה אופס');
-    _evaluate();
-  }
-
-  void updateThresholds(Thresholds t) {
-    thresholds = t;
-    t.save();
-    _evaluate();
-  }
-
-  // ---------------- חישוב רמת סיכון ----------------
+  // ---------------- רמות והתראות ----------------
 
   void _evaluate() {
-    final t = thresholds;
     final now = DateTime.now();
     final f = <String, Finding>{};
 
@@ -272,69 +268,38 @@ class Monitor extends ChangeNotifier {
       f['חיבור'] = const Finding('חיבור', Level.warning, 'החיבור לחיישן נותק – מנסה להתחבר מחדש');
     }
 
+    final s = status;
     if (state == LinkState.connected) {
       final lp = lastPacket;
       if (lp != null && now.difference(lp) > staleAfter) {
         f['חיבור'] = const Finding('חיבור', Level.warning, 'לא מתקבלים נתונים מהחיישן');
       }
+      if (s != null) {
+        f['לחץ'] = Finding('לחץ', s.pressure,
+            'ממוצע ${s.pAvgKpa.toStringAsFixed(1)} kPa · אזהרה מעל ${s.warnKpa} · סיכון מעל ${s.highKpa} · ${s.siteName}');
 
-      // לחץ: ממוצע על פני חלון זמן
-      _pressure.removeWhere((s) => now.difference(s.$1) > pressureWindow);
-      final pAvg = pressureAvg;
-      if (pAvg != null) {
-        final lvl = pAvg > t.pressureHigh
-            ? Level.high
-            : pAvg > t.pressureWarn
-                ? Level.warning
-                : Level.ok;
-        f['לחץ'] = Finding('לחץ', lvl,
-            'ממוצע ${pAvg.toStringAsFixed(1)} kPa (אזהרה מעל ${t.pressureWarn}, סיכון מעל ${t.pressureHigh})');
+        final t = values[Signal.tempForDt];
+        final dt = s.dT;
+        final tText = t == null ? '' : ' · ${t.toStringAsFixed(2)} °C ${s.ntcOk ? '(NTC)' : '(SHT35)'}';
+        f['טמפרטורה'] = Finding(
+            'טמפרטורה',
+            s.temperature,
+            dt == null
+                ? 'ממתין לקביעת baseline$tText'
+                : 'ΔT ${dt >= 0 ? '+' : ''}${dt.toStringAsFixed(2)} °C$tText');
+
+        final h = values[Signal.humidity];
+        final st = values[Signal.shtTemp];
+        f['לחות'] = Finding(
+            'לחות',
+            s.humidity,
+            !s.shtOk
+                ? 'חיישן SHT35 לא מזוהה'
+                : '${h?.toStringAsFixed(1) ?? '—'} %RH${st == null ? '' : ' · ${st.toStringAsFixed(1)} °C'}');
+
+        f['זמן לבישה'] = Finding('זמן לבישה', s.wear,
+            '${fmtDuration(s.wearTime)}${s.demoMode ? ' (DEMO)' : ''}');
       }
-
-      // טמפרטורה: ΔT ביחס ל-baseline
-      final skin = values[Signal.skinTemp];
-      final base = baseline;
-      if (skin != null && base != null) {
-        final dt = skin - base;
-        final lvl = dt >= t.dtHigh
-            ? Level.high
-            : dt >= t.dtWarn
-                ? Level.warning
-                : Level.ok;
-        final sign = dt >= 0 ? '+' : '';
-        f['טמפרטורה'] = Finding('טמפרטורה', lvl,
-            'ΔT $sign${dt.toStringAsFixed(2)} °C (עור ${skin.toStringAsFixed(2)}, baseline ${base.toStringAsFixed(2)})');
-      }
-
-      // לחות: גבוהה לאורך זמן -> כתום, כמעט 100% עם חום -> אדום
-      final h = values[Signal.humidity];
-      if (h != null) {
-        final airT = values[Signal.linerTemp] ?? skin;
-        if (h >= t.humidWarn) {
-          _humidSince ??= now;
-        } else {
-          _humidSince = null;
-        }
-        final since = _humidSince;
-        var lvl = Level.ok;
-        if (h >= t.humidHigh && airT != null && airT >= t.humidHighTemp) {
-          lvl = Level.high;
-        } else if (since != null && now.difference(since) >= t.humidDuration) {
-          lvl = Level.warning;
-        }
-        var detail = '${h.toStringAsFixed(1)} %RH';
-        if (airT != null) detail += ' · ${airT.toStringAsFixed(1)} °C';
-        if (since != null) detail += ' · מעל ${t.humidWarn.toStringAsFixed(0)}% כבר ${fmtDuration(now.difference(since))}';
-        f['לחות'] = Finding('לחות', lvl, detail);
-      }
-    }
-
-    // זמן לבישה
-    final worn = wornFor;
-    if (worn != null && state != LinkState.idle) {
-      final lvl = worn >= t.wearLimit ? Level.warning : Level.ok;
-      f['זמן לבישה'] = Finding('זמן לבישה', lvl,
-          '${fmtDuration(worn)} (סף ${fmtDuration(t.wearLimit)}${t.demoMode ? ' – מצב הדגמה' : ''})');
     }
 
     findings = f;
@@ -367,8 +332,7 @@ class Monitor extends ChangeNotifier {
   }
 
   void _raise(Finding x, DateTime now) {
-    final e = AlertEvent(now, x.param, x.level, x.detail);
-    _addEvent(e);
+    _addEvent(AlertEvent(now, x.param, x.level, x.detail));
     if (x.level == Level.high) _lastHighAlert[x.param] = now;
     _nativeNotify('${x.level.label}: ${x.param}', x.detail, x.level == Level.high);
     HapticFeedback.heavyImpact();

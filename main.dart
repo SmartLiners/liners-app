@@ -4,8 +4,6 @@ import 'package:flutter/material.dart';
 
 import 'monitor.dart';
 import 'risk.dart';
-import 'settings_screen.dart';
-import 'thresholds.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -50,8 +48,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _start() async {
-    final t = await Thresholds.load();
-    final m = Monitor(t);
+    final m = Monitor();
     await m.init();
     if (!mounted) {
       m.dispose();
@@ -82,13 +79,6 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
-  Future<void> _openSettings(Monitor m) async {
-    final result = await Navigator.of(context).push<Thresholds>(
-      MaterialPageRoute(builder: (_) => SettingsScreen(initial: m.thresholds)),
-    );
-    if (result != null) m.updateThresholds(result);
-  }
-
   @override
   Widget build(BuildContext context) {
     final m = _monitor;
@@ -102,13 +92,6 @@ class _HomePageState extends State<HomePage> {
           backgroundColor: const Color(0xFF1E2A38),
           foregroundColor: Colors.white,
           title: const Text('LinerS · ניטור והתראות'),
-          actions: [
-            IconButton(
-              icon: const Icon(Icons.tune),
-              tooltip: 'ספי התראה',
-              onPressed: () => _openSettings(m),
-            ),
-          ],
         ),
         body: ListView(
           padding: const EdgeInsets.all(16),
@@ -254,7 +237,7 @@ class _ActionsRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final m = monitor;
-    final worn = m.wornFor;
+    final worn = m.status?.wearTime;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -274,12 +257,12 @@ class _ActionsRow extends StatelessWidget {
               runSpacing: 8,
               children: [
                 OutlinedButton.icon(
-                  onPressed: m.state == LinkState.connected ? m.setBaseline : null,
+                  onPressed: m.canControl ? m.setBaseline : null,
                   icon: const Icon(Icons.thermostat),
                   label: const Text('קבע baseline'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: m.state == LinkState.idle ? null : m.resetWear,
+                  onPressed: m.canControl ? m.resetWear : null,
                   icon: const Icon(Icons.restart_alt),
                   label: const Text('איפוס זמן לבישה'),
                 ),
