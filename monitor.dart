@@ -118,7 +118,7 @@ class Monitor extends ChangeNotifier {
     await _connSub?.cancel();
     _connSub = null;
     try {
-      await d.connect(timeout: const Duration(seconds: 15));
+      await d.connect(license: License.nonprofit, timeout: const Duration(seconds: 15));
       await _subscribe(d);
       _connSub = d.connectionState.listen(_onConnState);
       lastPacket = DateTime.now();
