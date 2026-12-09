@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import 'ble_protocol.dart';
+import 'report.dart';
 import 'risk.dart';
 
 enum LinkState { idle, scanning, connecting, connected, reconnecting }
@@ -52,7 +57,15 @@ class Monitor extends ChangeNotifier {
 
   bool get canControl => state == LinkState.connected && _control != null;
 
+  /// שמירת כל המדדים והאירועים בטלפון, לייצוא לרופא
+  final recorder = Recorder();
+  DeviceStatus? _lastStatus; // נשמר גם אחרי ניתוק, בשביל הספים בדוח
+  bool exporting = false;
+
   Future<void> init() async {
+    try {
+      await recorder.init();
+    } catch (_) {}
     try {
       await _native.invokeMethod('requestPermission');
     } catch (_) {}
@@ -118,6 +131,7 @@ class Monitor extends ChangeNotifier {
     await _connSub?.cancel();
     _connSub = null;
     try {
+      // License.nonprofit: personal / educational use (FlutterBluePlus license)
       await d.connect(license: License.nonprofit, timeout: const Duration(seconds: 15));
       await _subscribe(d);
       _connSub = d.connectionState.listen(_onConnState);
@@ -154,15 +168,23 @@ class Monitor extends ChangeNotifier {
         if (!isStatus && sig == null) continue;
         if (isStatus) hasStatus = true;
 
-        void handle(List<int> data) => isStatus ? _onStatus(data) : _onData(sig!, data);
+        void handle(List<int> data) {
+          if (isStatus) {
+            _onStatus(data);
+          } else if (sig != null) {
+            _onData(sig, data);
+          }
+        }
 
-        if (c.properties.notify || c.properties.indicate) {
+        final subscribed = c.properties.notify || c.properties.indicate;
+        if (subscribed) {
           _dataSubs.add(c.onValueReceived.listen(handle));
           await c.setNotifyValue(true);
         }
         if (c.properties.read) {
           try {
-            handle(await c.read());
+            final v = await c.read(); // on Android a read also arrives via onValueReceived
+            if (!subscribed) handle(v);
           } catch (_) {}
         }
       }
@@ -210,6 +232,7 @@ class Monitor extends ChangeNotifier {
     values.clear();
     status = null;
     lastPacket = null;
+    recorder.flush();
     _set(LinkState.idle);
     _evaluate();
   }
@@ -254,8 +277,53 @@ class Monitor extends ChangeNotifier {
     final s = DeviceStatus.parse(data);
     if (s == null) return;
     status = s;
-    lastPacket = DateTime.now();
+    _lastStatus = s;
+    final now = DateTime.now();
+    lastPacket = now;
+    recorder.record(
+      now: now,
+      s: s,
+      pNow: values[Signal.pressure],
+      temp: values[Signal.tempForDt],
+      hum: values[Signal.humidity],
+      sht: values[Signal.shtTemp],
+    );
     _evaluate();
+  }
+
+  // ---------------- ייצוא לרופא ----------------
+
+  Future<void> exportReport() async {
+    if (exporting) return;
+    exporting = true;
+    error = null;
+    notifyListeners();
+    try {
+      final s = _lastStatus;
+      final file = await recorder.buildReport(
+        site: s?.siteName ?? 'PT',
+        warnKpa: s?.warnKpa ?? 24.5,
+        highKpa: s?.highKpa ?? 49.1,
+      );
+      await SharePlus.instance.share(ShareParams(
+        files: [
+          XFile(file.path,
+              mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+        ],
+        subject: 'LinerS – דוח ניטור',
+        text: 'מצורף דוח ניטור LinerS (קובץ Excel).',
+      ));
+    } catch (e) {
+      error = 'הייצוא נכשל: $e';
+    }
+    exporting = false;
+    notifyListeners();
+  }
+
+  Future<void> clearData() async {
+    await recorder.clear();
+    events.clear();
+    notifyListeners();
   }
 
   // ---------------- רמות והתראות ----------------
@@ -343,6 +411,7 @@ class Monitor extends ChangeNotifier {
   }
 
   void _addEvent(AlertEvent e) {
+    recorder.logEvent(e.time, e.param, e.level, e.detail);
     events.insert(0, e);
     if (events.length > 300) events.removeLast();
     _alerts.add(e);
@@ -368,5 +437,145 @@ class Monitor extends ChangeNotifier {
     _device?.disconnect();
     _alerts.close();
     super.dispose();
+  }
+}
+
+/// שומר מדידות (כל 5 שניות ובכל שינוי רמה) ואירועים בקבצים בטלפון,
+/// ומפיק מהם דוח CSV לרופא: סיכום, יומן התראות וכל המדידות.
+class Recorder {
+  static const recordEvery = Duration(seconds: 5);
+
+  static const _dataHeader = 'תאריך,שעה,לחץ רגעי (kPa),לחץ ממוצע (kPa),טמפרטורה (°C),ΔT (°C),'
+      'לחות (%RH),טמפ\' SHT35 (°C),זמן לבישה (שניות),רמת לחץ,רמת טמפרטורה,רמת לחות,'
+      'רמת זמן לבישה,רמה כללית';
+
+  File? _data;
+  File? _events;
+  final _pending = StringBuffer();
+  int _pendingRows = 0;
+  String? _lastKey;
+  DateTime _lastRow = DateTime.fromMillisecondsSinceEpoch(0);
+  Future<void> _chain = Future.value();
+
+  /// מתי התחילה השמירה (השורה הראשונה בקובץ)
+  DateTime? since;
+
+  Future<void> init() async {
+    final dir = await getApplicationDocumentsDirectory();
+    _data = File('${dir.path}/liners_measurements.csv');
+    _events = File('${dir.path}/liners_events.csv');
+    final f = _data!;
+    if (await f.exists()) {
+      try {
+        final first = await f.openRead().transform(utf8.decoder).transform(const LineSplitter()).first;
+        since = _parseTime(first.split(','));
+      } catch (_) {}
+    }
+  }
+
+  static String levelName(Level l) => switch (l) {
+        Level.ok => 'תקין',
+        Level.warning => 'אזהרה',
+        Level.high => 'סיכון גבוה',
+        Level.unknown => '—',
+      };
+
+  static String _date(DateTime t) => '${t.year}-${two(t.month)}-${two(t.day)}';
+  static String _num(double? v, [int digits = 2]) => v == null ? '' : v.toStringAsFixed(digits);
+  static String _quote(String s) => '"${s.replaceAll('"', '""')}"';
+
+  static DateTime? _parseTime(List<String> c) =>
+      c.length < 2 ? null : DateTime.tryParse('${c[0]}T${c[1]}');
+
+  void record({
+    required DateTime now,
+    required DeviceStatus s,
+    double? pNow,
+    double? temp,
+    double? hum,
+    double? sht,
+  }) {
+    final key = '${s.overall.index}${s.pressure.index}${s.temperature.index}'
+        '${s.humidity.index}${s.wear.index}';
+    if (key == _lastKey && now.difference(_lastRow) < recordEvery) return;
+    _lastKey = key;
+    _lastRow = now;
+    since ??= now;
+    _pending.writeln([
+      _date(now),
+      fmtTime(now),
+      _num(pNow, 1),
+      _num(s.pAvgKpa, 1),
+      _num(temp),
+      _num(s.dT),
+      _num(hum, 1),
+      _num(sht, 1),
+      '${s.wearTime.inSeconds}',
+      levelName(s.pressure),
+      levelName(s.temperature),
+      levelName(s.humidity),
+      levelName(s.wear),
+      levelName(s.overall),
+    ].join(','));
+    _pendingRows++;
+    if (_pendingRows >= 12) flush();
+  }
+
+  void logEvent(DateTime t, String param, Level level, String detail) {
+    final f = _events;
+    if (f == null) return;
+    final line = '${_date(t)},${fmtTime(t)},${_quote(param)},${levelName(level)},${_quote(detail)}\n';
+    _append(f, line);
+  }
+
+  Future<void> flush() {
+    final f = _data;
+    if (f == null || _pending.isEmpty) return _chain;
+    final text = _pending.toString();
+    _pending.clear();
+    _pendingRows = 0;
+    return _append(f, text);
+  }
+
+  Future<void> _append(File f, String text) {
+    _chain = _chain.then((_) async {
+      try {
+        await f.writeAsString(text, mode: FileMode.append, flush: true);
+      } catch (_) {}
+    });
+    return _chain;
+  }
+
+  Future<void> clear() async {
+    _pending.clear();
+    _pendingRows = 0;
+    await _chain;
+    for (final f in [_data, _events]) {
+      if (f != null && await f.exists()) await f.delete();
+    }
+    since = null;
+    _lastKey = null;
+  }
+
+  /// מפיק דוח Excel מסודר לרופא (סיכום, התראות, סיכום יומי, מדידות)
+  Future<File> buildReport({
+    required String site,
+    required double warnKpa,
+    required double highKpa,
+  }) async {
+    await flush();
+    final data = _data;
+    final ev = _events;
+    final dataLines = (data != null && await data.exists()) ? await data.readAsLines() : <String>[];
+    final eventLines = (ev != null && await ev.exists()) ? await ev.readAsLines() : <String>[];
+    final dir = await getTemporaryDirectory();
+    return buildExcelReport(
+      dataLines: dataLines,
+      eventLines: eventLines,
+      site: site,
+      warnKpa: warnKpa,
+      highKpa: highKpa,
+      out: File('${dir.path}/LinerS_report_${_date(DateTime.now())}.xlsx'),
+    );
   }
 }

@@ -37,14 +37,23 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Monitor? _monitor;
   StreamSubscription<AlertEvent>? _alertSub;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _start();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // שומרים את המדידות לקובץ כשהאפליקציה יורדת לרקע
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      _monitor?.recorder.flush();
+    }
   }
 
   Future<void> _start() async {
@@ -74,6 +83,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _alertSub?.cancel();
     _monitor?.dispose();
     super.dispose();
@@ -105,6 +115,8 @@ class _HomePageState extends State<HomePage> {
             _DetailsCard(monitor: m),
             const SizedBox(height: 12),
             _EventsCard(monitor: m),
+            const SizedBox(height: 12),
+            _RecordsCard(monitor: m),
           ],
         ),
       ),
@@ -345,6 +357,84 @@ class _EventsCard extends StatelessWidget {
               trailing: Text(fmtTime(e.time)),
             ),
         ],
+      ),
+    );
+  }
+}
+
+// ---------------- נתונים לרופא ----------------
+
+class _RecordsCard extends StatelessWidget {
+  const _RecordsCard({required this.monitor});
+  final Monitor monitor;
+
+  Future<void> _confirmClear(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('מחיקת כל הנתונים'),
+          content: const Text('כל המדידות וההתראות השמורות יימחקו. מומלץ לייצא דוח לפני כן.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('ביטול')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('מחיקה', style: TextStyle(color: Level.high.color)),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) await monitor.clearData();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final m = monitor;
+    final since = m.recorder.since;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.description_outlined),
+                SizedBox(width: 8),
+                Text('נתונים לרופא', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              since == null
+                  ? 'המדידות נשמרות בטלפון אוטומטית מרגע החיבור לחיישן.'
+                  : 'נשמרים נתונים מאז ${since.day}/${since.month}/${since.year} ${fmtTime(since)}',
+              style: TextStyle(color: Colors.grey.shade700),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: m.exporting ? null : m.exportReport,
+                  icon: m.exporting
+                      ? const SizedBox(
+                          width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.table_chart_outlined),
+                  label: const Text('ייצוא דוח לרופא'),
+                ),
+                TextButton.icon(
+                  onPressed: () => _confirmClear(context),
+                  icon: const Icon(Icons.delete_outline),
+                  label: const Text('מחיקת נתונים'),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
